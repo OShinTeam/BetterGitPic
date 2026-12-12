@@ -1,0 +1,140 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "版本号（不带 v 前缀，留空则用 tag）"
+        required: false
+
+permissions:
+  contents: write
+
+env:
+  GO_VERSION: "1.27.3"
+
+jobs:
+  # 先把版本号算出来给下游用，避免每个平台各算一遍
+  version:
+    name: Resolve version
+    runs-on: ubuntu-latest
+    outputs:
+      value: ${{ steps.ver.outputs.value }}
+    steps:
+      - name: Resolve
+        id: ver
+        shell: bash
+        run: |
+          if [ -n "${{ github.event.inputs.version }}" ]; then
+            v="${{ github.event.inputs.version }}"
+          elif [ "${{ github.ref_type }}" = "tag" ]; then
+            # tag 形如 v0.1.0，去掉前缀
+            v="${GITHUB_REF_NAME#v}"
+          else
+            echo "::error::手动触发时必须填 version（当前不是在 tag 上运行）"
+            exit 1
+          fi
+          echo "value=$v" >> "$GITHUB_OUTPUT"
+
+  # 三个平台并行，各自把产物传成 artifact。
+  #
+  # 每个平台用原生 runner：
+  #   - Windows 上 mygo 自动下载 NSIS 生成安装包，签名用 signtool；
+  #     换到 Linux 就得手动装 makensis 和 osslsigncode。
+  #   - darwin 必须 macOS（dmg + codesign）。
+  #   - linux 留在 ubuntu。
+  #
+  # 并行是有意的：macOS runner 配额少、排队久，但它现在只拖慢自己，
+  # 不会让 Linux/Windows 干等。
+  package:
+    name: Package (${{ matrix.target }})
+    needs: [version]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux/amd64
+            artifact: linux-amd64
+            os: ubuntu-latest
+          - target: windows/amd64
+            artifact: windows-amd64
+            os: windows-latest
+          - target: darwin/universal
+            artifact: darwin-universal
+            os: macos-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: Build
+        # 显式指定 bash：Windows runner 默认是 PowerShell，那里 `\` 不是续行符，
+        # 多行的 `go tool mygo build \` 会把反斜杠当成目录参数传进去，
+        # 于是 mygo 去 D:\ 找 go.mod 而失败。三个平台的 runner 都自带 bash，
+        # 统一用它，脚本只有一份写法。
+        shell: bash
+        env:
+          # 配了更新签名密钥才生效；没配则由 mygo 退化成 ad-hoc 签名
+          MYGO_UPDATER_PRIVATE_KEY: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY }}
+          # Windows 签名证书的密码，给 signtool 用；没配就是不签名
+          MYGO_WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.MYGO_WINDOWS_CERTIFICATE_PASSWORD }}
+        run: |
+          go tool mygo build \
+            -platform ${{ matrix.target }} \
+            -version "${{ needs.version.outputs.value }}"
+
+      - name: Show artifacts
+        shell: bash
+        run: find build -type f | sort
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: build/${{ matrix.artifact }}/
+          if-no-files-found: error
+          retention-days: 1
+
+  # 收齐三个平台的产物，一次性发到 Release。
+  # 单独一个 job 是为了让发布内容集中在一处，不依赖哪个平台的 runner。
+  publish:
+    name: Publish release
+    needs: [version, package]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: build
+
+      - name: Show downloaded layout
+        # 显式 bash：这一步用 find，PowerShell 里没有这个命令
+        shell: bash
+        # download-artifact 按 artifact 名展开成 build/<artifact>/，
+        # 与上传时的 build/<os>-<arch>/ 一一对应，下面的 glob 直接可用
+        run: find build -maxdepth 2 -type f | sort | head -40
+
+      - name: Upload to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          # tag 触发时用 tag 本身；手动触发时没有 tag，用版本号现造一个
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || format('v{0}', needs.version.outputs.value) }}
+          name: BetterGitPic ${{ needs.version.outputs.value }}
+          draft: true
+          # 只传用户要下载的产物，不传 .app 目录内部文件
+          files: |
+            build/darwin-universal/*.dmg
+            build/windows-amd64/*.exe
+            build/linux-amd64/*.deb
+            build/linux-amd64/*.rpm
+            build/linux-amd64/*.tar.gz
+            build/linux-amd64/PKGBUILD
+          fail_on_unmatched_files: false

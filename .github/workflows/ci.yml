@@ -1,0 +1,154 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+env:
+  GO_VERSION: "1.27.3"
+
+jobs:
+  # 静态检查与单元测试。
+  # 用 `go tool mygo vet` 而不是裸 `go vet`：mygo 的 vet 在 go vet 之外
+  # 还检查原生 UI 的模型错误（视图里读信号、视图外建元素等），
+  # 是框架唯一的静态守门人。
+  #
+  # 只在 Linux/Windows 上跑。macos runner 配额少，经常排队十几分钟才
+  # 分配，把整个流水线拖住；macOS 平台的代码路径由下面的 package 任务
+  # 交叉编译 + vet 覆盖，不值得为它占一个稀缺 runner。
+  check:
+    name: Lint & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: Verify dependencies
+        run: go mod verify
+
+      - name: Check go.mod is tidy
+        shell: bash
+        run: |
+          go mod tidy
+          if [ -n "$(git status --porcelain go.mod go.sum)" ]; then
+            echo "::error::go.mod / go.sum 不是最新，请本地跑一遍 go mod tidy 后提交"
+            git diff go.mod go.sum
+            exit 1
+          fi
+
+      - name: Vet (mygo + go)
+        run: go tool mygo vet
+
+      - name: Test
+        run: go test -count=1 ./...
+
+      - name: Test with race detector
+        # 压缩与上传、图库加载都在 goroutine 里回写 UI 状态，race 检测是
+        # 这条约定唯一的自动化守门人，不能省。
+        #
+        # 只在 Linux 上跑：race 需要 cgo，而 Windows runner 上 gcc 不一定
+        # 可用（要么没装 MinGW，要么 PATH 里没有），会让检查莫名其妙地红。
+        # 同一个 Go 代码的并发问题在哪个平台都是一样的，Linux 一份足够。
+        if: runner.os == 'Linux'
+        env:
+          CGO_ENABLED: "1"
+        run: go test -race -count=1 ./...
+
+  # 格式检查单独一个 job：不需要多平台各跑一遍，Linux 一份就够。
+  fmt:
+    name: gofmt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: Check formatting
+        shell: bash
+        run: |
+          # 全仓库检查；本地提交前跑一遍 gofmt -w . 即可保持一致。
+          unformatted=$(gofmt -l . 2>/dev/null | grep -v '^$' || true)
+          if [ -n "$unformatted" ]; then
+            echo "::error::以下文件不符合 gofmt："
+            echo "$unformatted"
+            echo "--- 差异 ---"
+            gofmt -d $unformatted
+            exit 1
+          fi
+          echo "全仓库符合 gofmt"
+
+  # 每个平台一个 job，并行打包。
+  #
+  # 不用 `-platform darwin/universal,windows/amd64,linux/amd64` 一次串起来：
+  # 那是同一个进程里依次编译三个目标，最慢的那个决定总时长。拆成矩阵后
+  # 三个平台各占一台机器同时跑，墙钟时间约等于最慢的单平台。
+  #
+  # 每个平台都用自己原生系统的 runner，不用 Linux 交叉编译：
+  #   - Windows 的安装包由 NSIS 生成，mygo 在 Windows 上会自动下载 NSIS，
+  #     在 Linux 上则要求预先装好 makensis（源码注释写得很清楚：
+  #     "Windows rarely has NSIS installed, so there mygo build downloads it...
+  #      elsewhere makensis must be installed"）。跑在 Windows 上就白拿这个能力。
+  #   - Windows 的代码签名在 Windows 上用 signtool（SDK 自带），在其他系统
+  #     必须装 osslsigncode。以后要签 exe，原生 runner 是唯一省事的路。
+  #
+  # 不写 needs：打包是最长的一环，让它跟检查同时开始，别排在检查后面。
+  package:
+    name: Package (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux/amd64
+            artifact: linux-amd64
+            os: ubuntu-latest
+          - target: windows/amd64
+            artifact: windows-amd64
+            os: windows-latest
+          - target: darwin/universal
+            artifact: darwin-universal
+            os: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: Build
+        # Windows 上 NSIS 由 mygo 自己下载，不用预装。
+        # darwin 目标留在 ubuntu：dmg 和签名需要 macOS，日常 CI 不碰，
+        # 那边只要 app bundle 能编出来就够。
+        run: go tool mygo build -platform ${{ matrix.target }}
+
+      - name: Show artifacts
+        shell: bash
+        run: find build -type f | sort
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: bettergitpic-${{ matrix.artifact }}
+          path: build/${{ matrix.artifact }}/
+          if-no-files-found: error
+          retention-days: 7

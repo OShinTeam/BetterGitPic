@@ -1,0 +1,7 @@
+{
+  "name": "BetterGitPic",
+  "identifier": "com.oshinteam.bettergitpic",
+  "version": "0.1.0-beta",
+  "out": "build",
+  "linux": { "webview": false }
+}
